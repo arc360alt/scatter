@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Icon as FontAwesomeIcon } from './Icon'
 import { faRightFromBracket, faTrash, faXmark } from '@fortawesome/free-solid-svg-icons'
-import { QUOTA_CAP_BYTES, useCloudStore } from '../store/cloud'
+import { useCloudStore } from '../store/cloud'
 import { getDeviceId } from '../lib/deviceId'
 import { formatBytes } from '../lib/formatBytes'
 import {
@@ -13,11 +13,11 @@ import { SettingsToggle } from './SettingsToggle'
 import { confirmDialog } from '../store/dialog'
 
 export function AccountSection() {
-  const configured = useCloudStore((s) => s.configured)
   const session = useCloudStore((s) => s.session)
   const authLoading = useCloudStore((s) => s.authLoading)
   const authError = useCloudStore((s) => s.authError)
   const usageBytes = useCloudStore((s) => s.usageBytes)
+  const quotaBytes = useCloudStore((s) => s.quotaBytes)
   const quotaExceeded = useCloudStore((s) => s.quotaExceeded)
   const devices = useCloudStore((s) => s.devices)
   const signUp = useCloudStore((s) => s.signUp)
@@ -34,21 +34,12 @@ export function AccountSection() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
 
-  if (!configured) {
-    return (
-      <section className="settings-section">
-        <h3>Account</h3>
-        <p className="settings-hint">Cloud sync isn't configured for this deployment.</p>
-      </section>
-    )
-  }
-
   function submitAuth() {
     // Checked against live store state, not the render-time `authLoading` closure above -
     // React state updates aren't synchronous, so a second Enter/click right after the first
     // (key repeat, a stray double keydown, whatever) could otherwise fire before the button
-    // visually disables, sending two requests (and, e.g., burning through Supabase's email
-    // rate limit on a single "one" signup attempt).
+    // visually disables, sending two requests (e.g. a signup racing itself into an "account already
+    // exists" error).
     if (useCloudStore.getState().authLoading) return
     if (!email.trim() || !password) return
     if (mode === 'signup') void signUp(email.trim(), password)
@@ -93,7 +84,7 @@ export function AccountSection() {
     )
   }
 
-  const usagePct = Math.min(100, (usageBytes / QUOTA_CAP_BYTES) * 100)
+  const usagePct = Math.min(100, (usageBytes / quotaBytes) * 100)
   const currentDeviceId = getDeviceId()
 
   return (
@@ -109,7 +100,7 @@ export function AccountSection() {
           />
         </div>
         <span className="settings-collapsible-hint">
-          {formatBytes(usageBytes)} / {formatBytes(QUOTA_CAP_BYTES)}
+          {formatBytes(usageBytes)} / {formatBytes(quotaBytes)}
         </span>
       </div>
       {quotaExceeded && (

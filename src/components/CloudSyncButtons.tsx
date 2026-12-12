@@ -3,7 +3,6 @@ import { faCloudArrowDown, faCloudArrowUp, faSpinner } from '@fortawesome/free-s
 import { useCloudStore } from '../store/cloud'
 
 export function CloudSyncButtons() {
-  const configured = useCloudStore((s) => s.configured)
   const session = useCloudStore((s) => s.session)
   const saving = useCloudStore((s) => s.saving)
   const loadingWorkspace = useCloudStore((s) => s.loadingWorkspace)
@@ -13,7 +12,7 @@ export function CloudSyncButtons() {
   const saveNow = useCloudStore((s) => s.saveNow)
   const loadNow = useCloudStore((s) => s.loadNow)
 
-  if (!configured || !session) return null
+  if (!session) return null
 
   return (
     <div className="cloud-sync-buttons">

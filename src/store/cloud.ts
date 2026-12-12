@@ -1,7 +1,6 @@
 import { create } from 'zustand'
 import { set as idbSet } from 'idb-keyval'
-import type { Session } from '@supabase/supabase-js'
-import { cloudSyncConfigured, supabase } from '../lib/supabaseClient'
+import { api, ApiError, onUnauthorized, setAuthToken } from '../lib/api'
 import { getDeviceId, getDeviceLabel } from '../lib/deviceId'
 import { workspaceImageIds } from '../lib/cardText'
 import { loadImageBlob, saveImageBlobWithId } from '../lib/imageStore'
@@ -11,7 +10,18 @@ import { useSettingsStore } from './settings'
 import { useToastStore } from './toast'
 import type { Workspace } from '../types'
 
-export const QUOTA_CAP_BYTES = 12 * 1024 * 1024
+/** Fallback until the server reports its actual cap via /usage. */
+const DEFAULT_QUOTA_CAP_BYTES = 12 * 1024 * 1024
+
+export interface CloudUser {
+  id: string
+  email: string
+}
+
+export interface CloudSession {
+  token: string
+  user: CloudUser
+}
 
 interface CloudWorkspaceRow {
   id: string
@@ -44,11 +54,11 @@ export interface WorkspaceConflict {
 }
 
 interface CloudState {
-  configured: boolean
-  session: Session | null
+  session: CloudSession | null
   authLoading: boolean
   authError: string | null
   usageBytes: number
+  quotaBytes: number
   quotaExceeded: boolean
   devices: DeviceRow[]
   conflict: WorkspaceConflict | null
@@ -80,28 +90,62 @@ interface CloudState {
   loadNow: () => Promise<void>
 }
 
+// ---------------------------------------------------------------------------
+// Session persistence - the bearer token lives in localStorage so a reload
+// stays signed in. It only grants access to this user's synced data.
+// ---------------------------------------------------------------------------
+
+const SESSION_KEY = 'scatter-cloud-session'
+
+function loadStoredSession(): CloudSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CloudSession
+    return parsed?.token && parsed.user?.id ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function storeSession(session: CloudSession | null) {
+  try {
+    if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session))
+    else localStorage.removeItem(SESSION_KEY)
+  } catch {
+    // localStorage unavailable - the session just won't survive a reload
+  }
+}
+
+function isQuotaError(err: unknown): boolean {
+  return err instanceof ApiError && err.code === 'quota_exceeded'
+}
+
 const uploadedImageIds = new Set<string>()
 
 function cardCount(workspace: Workspace): number {
   return workspace.cards.length
 }
 
-async function pushImagesForWorkspace(workspace: Workspace, userId: string) {
-  if (!supabase) return
+async function pushImagesForWorkspace(workspace: Workspace) {
   const ids = workspaceImageIds(workspace.cards)
   for (const id of ids) {
     if (uploadedImageIds.has(id)) continue
     const blob = await loadImageBlob(id)
     if (!blob) continue
-    const { error } = await supabase.storage
-      .from('images')
-      .upload(`${userId}/${id}`, blob, { upsert: true, contentType: blob.type || 'application/octet-stream' })
-    if (!error) uploadedImageIds.add(id)
+    try {
+      await api(`/images/${encodeURIComponent(id)}`, { method: 'PUT', body: blob })
+      uploadedImageIds.add(id)
+    } catch (err) {
+      if (isQuotaError(err)) {
+        useCloudStore.setState({ quotaExceeded: true })
+        return
+      }
+    }
   }
 }
 
-async function pullImagesForWorkspace(workspace: Workspace, userId: string) {
-  if (!supabase) return
+async function pullImagesForWorkspace(workspace: Workspace) {
   const ids = workspaceImageIds(workspace.cards)
   for (const id of ids) {
     const existing = await loadImageBlob(id)
@@ -109,16 +153,19 @@ async function pullImagesForWorkspace(workspace: Workspace, userId: string) {
       uploadedImageIds.add(id)
       continue
     }
-    const { data, error } = await supabase.storage.from('images').download(`${userId}/${id}`)
-    if (error || !data) continue
-    await saveImageBlobWithId(id, data)
-    uploadedImageIds.add(id)
+    try {
+      const blob = await api<Blob>(`/images/${encodeURIComponent(id)}`, { as: 'blob' })
+      await saveImageBlobWithId(id, blob)
+      uploadedImageIds.add(id)
+    } catch {
+      // missing on the server too, or a network blip - picked up again on the next sync
+    }
   }
 }
 
 async function pushWorkspaceNow(clientWorkspaceId: string) {
   const state = useCloudStore.getState()
-  if (!supabase || !state.session || state.quotaExceeded) return
+  if (!state.session || state.quotaExceeded) return
   const meta = useWorkspaceRegistry.getState().workspaces.find((w) => w.id === clientWorkspaceId)
   if (!meta) return
 
@@ -128,39 +175,35 @@ async function pushWorkspaceNow(clientWorkspaceId: string) {
     ? wsState.snapshot()
     : await loadWorkspace(clientWorkspaceId, blankWorkspace)
 
-  const { error } = await supabase.from('workspaces').upsert(
-    {
-      user_id: state.session.user.id,
-      client_workspace_id: clientWorkspaceId,
-      name: meta.name,
-      data,
-      device_id: getDeviceId(),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'user_id,client_workspace_id' }
-  )
-
-  if (error) {
-    if (error.message.includes('Storage limit')) useCloudStore.setState({ quotaExceeded: true })
+  try {
+    await api(`/workspaces/${encodeURIComponent(clientWorkspaceId)}`, {
+      method: 'PUT',
+      json: { name: meta.name, data },
+    })
+  } catch (err) {
+    if (isQuotaError(err)) useCloudStore.setState({ quotaExceeded: true })
     return
   }
 
   if (isActive) useCloudStore.setState({ hasUnsavedChanges: false })
-  await pushImagesForWorkspace(data, state.session.user.id)
+  await pushImagesForWorkspace(data)
   void useCloudStore.getState().refreshUsage()
 }
 
 async function deleteCloudWorkspace(clientWorkspaceId: string) {
-  const session = useCloudStore.getState().session
-  if (!supabase || !session) return
-  await supabase.from('workspaces').delete().eq('user_id', session.user.id).eq('client_workspace_id', clientWorkspaceId)
+  if (!useCloudStore.getState().session) return
+  try {
+    await api(`/workspaces/${encodeURIComponent(clientWorkspaceId)}`, { method: 'DELETE' })
+  } catch {
+    return
+  }
   void useCloudStore.getState().refreshUsage()
 }
 
 async function pullNewWorkspace(row: CloudWorkspaceRow) {
   await idbSet(storageKey(row.client_workspace_id), { workspace: row.data, savedAt: Date.now() })
   useWorkspaceRegistry.getState().adoptCloudWorkspace(row.client_workspace_id, row.name)
-  await pullImagesForWorkspace(row.data, row.user_id)
+  await pullImagesForWorkspace(row.data)
 }
 
 function raiseConflict(workspaceId: string, workspaceName: string, local: Workspace, cloudRow: CloudWorkspaceRow) {
@@ -178,14 +221,16 @@ function raiseConflict(workspaceId: string, workspaceName: string, local: Worksp
 }
 
 async function syncAllWorkspaces() {
-  if (!supabase) return
-  const session = useCloudStore.getState().session
-  if (!session) return
+  if (!useCloudStore.getState().session) return
   useCloudStore.setState({ syncing: true })
 
   try {
-    const { data: cloudRows } = await supabase.from('workspaces').select('*').eq('user_id', session.user.id)
-    const rows = (cloudRows ?? []) as CloudWorkspaceRow[]
+    let rows: CloudWorkspaceRow[]
+    try {
+      rows = await api<CloudWorkspaceRow[]>('/workspaces')
+    } catch {
+      return // offline / server down - try again on the next sync
+    }
     const localMetas = useWorkspaceRegistry.getState().workspaces
     const cloudById = new Map(rows.map((r) => [r.client_workspace_id, r]))
     const localIds = new Set(localMetas.map((m) => m.id))
@@ -219,23 +264,21 @@ async function syncAllWorkspaces() {
 
 /** Manual "load" - checks just the active workspace against the cloud, on demand. */
 async function checkCloudForActiveWorkspace() {
-  if (!supabase) return
-  const session = useCloudStore.getState().session
-  if (!session) return
+  if (!useCloudStore.getState().session) return
   const workspaceId = useWorkspaceStore.getState().currentWorkspaceId
   const meta = useWorkspaceRegistry.getState().workspaces.find((w) => w.id === workspaceId)
   if (!meta) return
 
-  const { data: cloudRow } = await supabase
-    .from('workspaces')
-    .select('*')
-    .eq('user_id', session.user.id)
-    .eq('client_workspace_id', workspaceId)
-    .maybeSingle<CloudWorkspaceRow>()
-
-  if (!cloudRow) {
-    // Nothing on the cloud for this workspace yet - push it up rather than "load" nothing.
-    await pushWorkspaceNow(workspaceId)
+  let cloudRow: CloudWorkspaceRow
+  try {
+    cloudRow = await api<CloudWorkspaceRow>(`/workspaces/${encodeURIComponent(workspaceId)}`)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) {
+      // Nothing on the cloud for this workspace yet - push it up rather than "load" nothing.
+      await pushWorkspaceNow(workspaceId)
+    } else if (err instanceof ApiError && err.status !== 401) {
+      useToastStore.getState().show(err.message)
+    }
     return
   }
 
@@ -274,31 +317,29 @@ function remainingCooldownSeconds(endsAt: number): number {
   return Math.max(1, Math.ceil((endsAt - Date.now()) / 1000))
 }
 
-let revocationTimer: ReturnType<typeof setInterval> | null = null
+// Device heartbeat: refreshes "last seen" on startup and every minute. Kicking a
+// device deletes its session server-side, so the next heartbeat comes back 401 and
+// the onUnauthorized handler below signs this device out locally.
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null
 
-function stopRevocationPolling() {
-  if (revocationTimer) {
-    clearInterval(revocationTimer)
-    revocationTimer = null
+function stopHeartbeat() {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer)
+    heartbeatTimer = null
   }
 }
 
-function startRevocationPolling(userId: string) {
-  stopRevocationPolling()
-  const check = async () => {
-    if (!supabase) return
-    const { data } = await supabase
-      .from('devices')
-      .select('revoked_at')
-      .eq('user_id', userId)
-      .eq('device_id', getDeviceId())
-      .maybeSingle()
-    if (data?.revoked_at) {
-      await useCloudStore.getState().signOut()
-    }
+async function sendHeartbeat() {
+  try {
+    await api('/devices/heartbeat', { method: 'POST', json: { label: getDeviceLabel() } })
+  } catch {
+    // 401s are handled by onUnauthorized; anything else is just a missed beat
   }
-  void check()
-  revocationTimer = setInterval(() => void check(), 60_000)
+}
+
+function startHeartbeat() {
+  stopHeartbeat()
+  heartbeatTimer = setInterval(() => void sendHeartbeat(), 60_000)
 }
 
 // Auto-save: pushes the active workspace on an interval (configurable in
@@ -329,20 +370,6 @@ function startAutoSaveTimer() {
   )
 }
 
-async function registerDevice(userId: string) {
-  if (!supabase) return
-  await supabase.from('devices').upsert(
-    {
-      user_id: userId,
-      device_id: getDeviceId(),
-      label: getDeviceLabel(),
-      last_seen_at: new Date().toISOString(),
-      revoked_at: null,
-    },
-    { onConflict: 'user_id,device_id' }
-  )
-}
-
 // App.tsx kicks off cloud init and workspace-registry init in parallel, so the
 // registry (which syncAllWorkspaces reads from) might not be hydrated yet.
 function waitForRegistryHydrated(): Promise<void> {
@@ -357,9 +384,10 @@ function waitForRegistryHydrated(): Promise<void> {
   })
 }
 
-async function handleSignedIn(session: Session) {
-  await registerDevice(session.user.id)
-  startRevocationPolling(session.user.id)
+async function handleSignedIn() {
+  await sendHeartbeat()
+  if (!useCloudStore.getState().session) return // kicked/expired while starting up
+  startHeartbeat()
   startAutoSaveTimer()
   await useCloudStore.getState().refreshDevices()
   await useCloudStore.getState().refreshUsage()
@@ -367,12 +395,58 @@ async function handleSignedIn(session: Session) {
   void syncAllWorkspaces()
 }
 
+/** Clears everything session-related on this device, without talking to the server. */
+function clearLocalSession() {
+  stopHeartbeat()
+  stopAutoSaveTimer()
+  if (saveCooldownTimer) clearTimeout(saveCooldownTimer)
+  if (loadCooldownTimer) clearTimeout(loadCooldownTimer)
+  setAuthToken(null)
+  storeSession(null)
+  uploadedImageIds.clear()
+  useCloudStore.setState({
+    session: null,
+    devices: [],
+    usageBytes: 0,
+    quotaExceeded: false,
+    conflict: null,
+    hasUnsavedChanges: false,
+    saveOnCooldown: false,
+    loadOnCooldown: false,
+  })
+}
+
+onUnauthorized(() => {
+  if (!useCloudStore.getState().session) return
+  clearLocalSession()
+  useToastStore.getState().show('You were signed out of cloud sync on this device.')
+})
+
+async function authenticate(path: '/auth/signup' | '/auth/login', email: string, password: string) {
+  useCloudStore.setState({ authLoading: true, authError: null })
+  try {
+    const session = await api<CloudSession>(path, {
+      method: 'POST',
+      json: { email, password, device_id: getDeviceId(), device_label: getDeviceLabel() },
+    })
+    setAuthToken(session.token)
+    storeSession(session)
+    useCloudStore.setState({ session, authLoading: false })
+    void handleSignedIn()
+  } catch (err) {
+    useCloudStore.setState({
+      authLoading: false,
+      authError: err instanceof Error ? err.message : 'Something went wrong.',
+    })
+  }
+}
+
 export const useCloudStore = create<CloudState>((set, get) => ({
-  configured: cloudSyncConfigured,
   session: null,
   authLoading: false,
   authError: null,
   usageBytes: 0,
+  quotaBytes: DEFAULT_QUOTA_CAP_BYTES,
   quotaExceeded: false,
   devices: [],
   conflict: null,
@@ -384,68 +458,54 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   hasUnsavedChanges: false,
 
   init: async () => {
-    if (!supabase) return
-    const { data } = await supabase.auth.getSession()
-    set({ session: data.session })
-    if (data.session) void handleSignedIn(data.session)
-
-    supabase.auth.onAuthStateChange((_event, session) => {
-      const wasSignedIn = Boolean(get().session)
+    const stored = loadStoredSession()
+    if (!stored) return
+    setAuthToken(stored.token)
+    set({ session: stored })
+    // A 401 here (expired / kicked while away) signs out via onUnauthorized; if the
+    // server is just unreachable, stay signed in and let later requests retry.
+    try {
+      const { user } = await api<{ user: CloudUser }>('/auth/me')
+      const session = { token: stored.token, user }
+      storeSession(session)
       set({ session })
-      if (session && !wasSignedIn) void handleSignedIn(session)
-      if (!session && wasSignedIn) {
-        stopRevocationPolling()
-        stopAutoSaveTimer()
-      }
-    })
+    } catch {
+      if (!get().session) return
+    }
+    void handleSignedIn()
   },
 
-  signUp: async (email, password) => {
-    if (!supabase) return
-    set({ authLoading: true, authError: null })
-    const { error } = await supabase.auth.signUp({ email, password })
-    set({ authLoading: false, authError: error?.message ?? null })
-  },
+  signUp: (email, password) => authenticate('/auth/signup', email, password),
 
-  signIn: async (email, password) => {
-    if (!supabase) return
-    set({ authLoading: true, authError: null })
-    const { error } = await supabase.auth.signInWithPassword({ email, password })
-    set({ authLoading: false, authError: error?.message ?? null })
-  },
+  signIn: (email, password) => authenticate('/auth/login', email, password),
 
   signOut: async () => {
-    stopRevocationPolling()
-    stopAutoSaveTimer()
-    if (saveCooldownTimer) clearTimeout(saveCooldownTimer)
-    if (loadCooldownTimer) clearTimeout(loadCooldownTimer)
-    if (supabase) await supabase.auth.signOut()
-    set({
-      session: null,
-      devices: [],
-      usageBytes: 0,
-      quotaExceeded: false,
-      conflict: null,
-      hasUnsavedChanges: false,
-      saveOnCooldown: false,
-      loadOnCooldown: false,
-    })
+    if (get().session) {
+      try {
+        await api('/auth/logout', { method: 'POST' })
+      } catch {
+        // already invalid or server unreachable - signing out locally either way
+      }
+    }
+    clearLocalSession()
   },
 
   deleteAccount: async () => {
-    const session = get().session
-    if (!session) return
-    await fetch('/api/delete-account', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${session.access_token}` },
-    })
-    await get().signOut()
+    if (!get().session) return
+    try {
+      await api('/account', { method: 'DELETE' })
+    } catch (err) {
+      if (err instanceof ApiError && err.status !== 401) {
+        useToastStore.getState().show(`Couldn't delete your account: ${err.message}`)
+        return
+      }
+    }
+    clearLocalSession()
   },
 
   resolveConflict: async (choice) => {
     const conflict = get().conflict
-    const session = get().session
-    if (!conflict || !supabase || !session) return
+    if (!conflict || !get().session) return
 
     if (choice === 'local') {
       await pushWorkspaceNow(conflict.workspaceId)
@@ -454,7 +514,7 @@ export const useCloudStore = create<CloudState>((set, get) => ({
       if (useWorkspaceStore.getState().currentWorkspaceId === conflict.workspaceId) {
         useWorkspaceStore.getState().hydrate(conflict.cloud, conflict.workspaceId)
       }
-      await pullImagesForWorkspace(conflict.cloud, session.user.id)
+      await pullImagesForWorkspace(conflict.cloud)
     }
 
     set({ conflict: null, hasUnsavedChanges: false })
@@ -462,30 +522,32 @@ export const useCloudStore = create<CloudState>((set, get) => ({
   },
 
   kickDevice: async (deviceRowId) => {
-    if (!supabase) return
-    await supabase.from('devices').update({ revoked_at: new Date().toISOString() }).eq('id', deviceRowId)
+    if (!get().session) return
+    try {
+      await api(`/devices/${encodeURIComponent(deviceRowId)}/revoke`, { method: 'POST' })
+    } catch (err) {
+      if (err instanceof ApiError && err.status !== 401) useToastStore.getState().show(err.message)
+    }
     void get().refreshDevices()
   },
 
   refreshUsage: async () => {
-    if (!supabase) return
-    const session = get().session
-    if (!session) return
-    const { data } = await supabase.from('usage').select('bytes_used').eq('user_id', session.user.id).maybeSingle()
-    const bytes = data?.bytes_used ?? 0
-    set({ usageBytes: bytes, quotaExceeded: bytes >= QUOTA_CAP_BYTES })
+    if (!get().session) return
+    try {
+      const { bytes_used, cap_bytes } = await api<{ bytes_used: number; cap_bytes: number }>('/usage')
+      set({ usageBytes: bytes_used, quotaBytes: cap_bytes, quotaExceeded: bytes_used >= cap_bytes })
+    } catch {
+      // keep the last known value
+    }
   },
 
   refreshDevices: async () => {
-    if (!supabase) return
-    const session = get().session
-    if (!session) return
-    const { data } = await supabase
-      .from('devices')
-      .select('*')
-      .eq('user_id', session.user.id)
-      .order('last_seen_at', { ascending: false })
-    set({ devices: (data ?? []) as DeviceRow[] })
+    if (!get().session) return
+    try {
+      set({ devices: await api<DeviceRow[]>('/devices') })
+    } catch {
+      // keep the last known list
+    }
   },
 
   saveNow: async () => {

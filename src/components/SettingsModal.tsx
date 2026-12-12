@@ -325,7 +325,7 @@ function SettingsModalInner({ tab }: { tab: SettingsTab }) {
                 of products, provided for free under the MIT license for all.
               </p>
             </div>
-            <p className="about-made">Made with React, WebLLM and Supabase.</p>
+            <p className="about-made">Made with React, WebLLM and Rust.</p>
           </section>
           )}
         </div>
