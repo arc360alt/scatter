@@ -1284,6 +1284,40 @@
     font-family: 'Inter', system-ui, sans-serif;
   }
 
+  .downloads-primary {
+    background: var(--nk-primary);
+    color: var(--nk-primary-foreground);
+    border-radius: var(--nk-radius-md);
+    box-shadow: var(--nk-shadow-xs);
+  }
+
+  .downloads-primary-label {
+    font-weight: 600;
+  }
+
+  .downloads-intro {
+    font-size: 0.79rem;
+  }
+
+  .downloads-list-heading {
+    font-size: 0.72rem;
+    font-weight: 500;
+  }
+
+  .downloads-row {
+    padding: 0.55rem 0.4rem;
+    border-radius: var(--nk-radius-md);
+  }
+
+  .downloads-row:hover {
+    background: var(--nk-accent);
+  }
+
+  .downloads-row-label {
+    font-size: 0.79rem;
+    font-weight: 500;
+  }
+
   .about-section {
     border-top: none;
     padding-top: 0;

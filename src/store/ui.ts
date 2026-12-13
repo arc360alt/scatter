@@ -15,7 +15,7 @@ export interface ContextMenuState {
   touch: boolean
 }
 
-export type SettingsTab = 'general' | 'board' | 'account' | 'about'
+export type SettingsTab = 'general' | 'board' | 'account' | 'downloads' | 'about'
 
 interface UiState {
   contextMenu: ContextMenuState | null

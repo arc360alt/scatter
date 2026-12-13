@@ -3,6 +3,7 @@ import { Icon as FontAwesomeIcon } from './Icon'
 import {
   faCircleInfo,
   faCloudArrowUp,
+  faDesktop,
   faGear,
   faKeyboard,
   faTableCellsLarge,
@@ -16,6 +17,7 @@ import { saveImageBlob } from '../lib/imageStore'
 import { useBlobImageUrl } from '../lib/useBlobImageUrl'
 import { ImageLibrarySection } from './ImageLibrarySection'
 import { AccountSection } from './AccountSection'
+import { DownloadsSection } from './DownloadsSection'
 import { SettingsToggle } from './SettingsToggle'
 import { useUiStore, type SettingsTab } from '../store/ui'
 import { ADD_ENTRIES } from '../lib/cardFactory'
@@ -45,6 +47,7 @@ const TABS: { id: SettingsTab; label: string; icon: typeof faGear }[] = [
   { id: 'general', label: 'General', icon: faGear },
   { id: 'board', label: 'Board', icon: faTableCellsLarge },
   { id: 'account', label: 'Account & data', icon: faCloudArrowUp },
+  { id: 'downloads', label: 'Downloads', icon: faDesktop },
   { id: 'about', label: 'About', icon: faCircleInfo },
 ]
 
@@ -284,6 +287,8 @@ function SettingsModalInner({ tab }: { tab: SettingsTab }) {
           )}
 
           {show('account') && <AccountSection />}
+
+          {show('downloads') && <DownloadsSection />}
 
           {show('about') && (
           <section className="settings-section about-section">
